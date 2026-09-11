@@ -1,143 +1,221 @@
-# Java HashMap Internals: A Deep Dive for Interview Preparation
+# Java `Map` & `HashMap` Internals
 
-## TL;DR
-This lesson covers the `Map` interface and provides an in-depth look at how `HashMap` works internally — the array-of-nodes data structure, how `put()` and `get()` actually compute indices and store data, and the performance-tuning mechanisms (**load factor**, **rehashing**, **treeification**) that keep operations fast. It closes with the `hashCode()`/`equals()` contract and a comparison between `HashMap` and `Hashtable` — all frequently asked interview topics.
+## 1. Why `Map` Is Not Part of the `Collection` Hierarchy
 
-## Map Basics vs. Collections
+- `List`, `Set`, `Queue`, `Stack` etc. all extend `Collection` because their APIs operate on a **single stream of values** (add, remove, iterate over one value at a time).
+- `Map` stores **key-value pairs**, not standalone values — its operations (lookup by key, insert by key, etc.) are fundamentally different, so the `Collection` method set doesn't apply.
+- This is why `Map` is a **separate interface hierarchy**, not a child of `Collection`.
+- Relevance to `Set`: `HashSet` is internally backed by a `HashMap`, `LinkedHashSet` by a `LinkedHashMap`, and `TreeSet` by a `TreeMap` — understanding `Map` internals is a prerequisite for understanding `Set` internals.
 
-**Why `Map` is not a child of `Collection`:** Every type under the `Collection` interface (`List`, `Set`, `Queue`, etc.) deals with a **single stream of values** — value one, value two, value three — and all of `Collection`'s methods are designed around manipulating that flat list of values. `Map`, however, deals with **key-value pairs**, requiring a fundamentally different set of operations (`get(key)`, `put(key, value)`, `containsKey()`, etc.) that don't make sense for a plain value collection. Since the functionality doesn't overlap, `Map` was deliberately kept as a separate interface rather than folded into the `Collection` hierarchy.
+---
 
-**Basic properties of `Map`:**
-- It's an **interface**, with concrete implementations including `HashMap`, `Hashtable`, `LinkedHashMap`, and `TreeMap`.
-- Stores data as **key-value pairs**.
-- **Keys must be unique** — no duplicate keys are allowed. Inserting a duplicate key **overwrites** the existing value for that key.
-- **Values can be duplicated** freely across different keys.
+## 2. `Map` Interface — Core Properties
 
-## HashMap Internal Architecture (Deep Dive)
+- `Map` is an **interface**; concrete implementations include `HashMap`, `Hashtable`, `LinkedHashMap`, `TreeMap`.
+- Stores data as **key → value** pairs.
+- **Keys must be unique** — inserting a duplicate key **overwrites** the existing value for that key.
+- **Values may be duplicated** across different keys.
 
-### The Underlying Data Structure
-Internally, `HashMap` is backed by an **array of nodes**, where each node implements the `Map.Entry<K, V>` sub-interface (Java's actual implementation class is called `Node<K, V>`).
+### Common Methods
+
+| Method | Responsibility |
+|---|---|
+| `size()` | Returns the number of key-value mappings present. |
+| `isEmpty()` | Returns `true` if the map has zero mappings. |
+| `containsKey(k)` | Returns `true` if the given key exists in the map. |
+| `get(k)` | Returns the value mapped to the given key. |
+| `put(k, v)` | Inserts a new mapping, or **overwrites** the value if the key already exists. |
+| `putIfAbsent(k, v)` | Inserts the mapping only if the key is **absent**, or if the key exists but its **current value is `null`**. Does nothing if the key already maps to a non-null value. |
+| `remove(k)` | Removes the mapping for the given key and returns the removed value. |
+| `keySet()` | Returns a `Set` view containing all keys. |
+| `values()` | Returns a `Collection` view containing all values. |
+| `entrySet()` | Returns a set-like view of all key-value mapping objects (`Map.Entry`), used for iteration. |
+| `getOrDefault(k, default)` | Returns the value for the key if present, otherwise returns the supplied default value. |
+
+---
+
+## 3. Core Components (Internal Design)
+
+| Component | Responsibility |
+|---|---|
+| `Map.Entry<K,V>` | A **sub-interface** nested inside `Map`. Represents a single key-value mapping abstraction. Cannot be implemented/accessed directly — accessed through the enclosing `Map` interface. |
+| `Node<K,V>` (in `HashMap`) | `HashMap`'s concrete implementation of `Map.Entry`. Each node holds **four fields**: `hash`, `key`, `value`, `next` (a pointer to the next `Node` in the same bucket, forming a linked list on collision). |
+| `table` (internal array) | The backing array of `Node<K,V>` buckets — this is where all entries are physically stored. Its length is the map's **capacity**. |
+| **Load Factor** | A threshold ratio (default **0.75**) controlling when the internal table is resized (`capacity × loadFactor` = resize threshold). |
+| **Rehashing** | The process of doubling the table's capacity and recomputing bucket indices for all existing entries when the threshold is crossed. |
+| **Treeify threshold** | When a single bucket's linked list grows to a defined size (default **8**), `HashMap` converts that bucket's linked list into a **balanced binary search tree** (red-black tree) to bound worst-case lookup time. |
+
+---
+
+## 4. Internal Storage Structure
+
+- `HashMap` stores data as **an array of `Node<K,V>`** (`table`), where each `Node` has: `hash`, `key`, `value`, `next`.
+- **Default initial capacity**: `16` (indices `0`–`15`) when no size is specified in the constructor.
+- A custom initial capacity can optionally be provided at construction time.
+
+---
+
+## 5. `put(key, value)` — Step-by-Step Execution Flow
+
+1. **Compute hash**: `hashCode()` is invoked on the key to produce a hash value. The same key always produces the same hash on repeated calls (see the hashCode/equals contract in §7).
+2. **Compute bucket index**: `index = hash % table.length` (conceptually — actual `HashMap` implementation uses bitwise operations, but the effect is index-within-capacity).
+3. **Check the target bucket**:
+   - **If empty** → a new `Node(hash, key, value, next=null)` is placed directly at that index.
+   - **If occupied** (collision) → `HashMap` checks whether an existing node in that bucket has the **same key** (via `equals()`):
+     - **Same key found** → the existing value is **overwritten**.
+     - **No matching key** → a **new `Node`** is created and **appended** to the bucket's linked list (`next` pointer chains it to the existing node(s)), forming a linked-list-per-bucket structure — this is how **hash collisions** are resolved.
+4. If the bucket's chain length reaches the **treeify threshold** (8), the linked list in that bucket is converted into a **balanced red-black tree** instead of continuing to grow as a linked list.
+5. After every insertion, `HashMap` checks whether `size > capacity × loadFactor`. If so, it triggers **rehashing**: capacity doubles (16 → 32 → 64 → 128 …, always a power of two), and every existing entry is recomputed into a new bucket index in the enlarged table.
+
+---
+
+## 6. `get(key)` — Step-by-Step Execution Flow
+
+1. **Compute hash** of the given key using the same `hashCode()` logic used during `put` — guaranteed to reproduce the same hash for an equal key.
+2. **Compute bucket index** the same way as in `put` (`hash % table.length`).
+3. **Traverse the bucket**: iterate the linked list (or tree) at that index, comparing each node's key against the target key using `equals()`.
+4. On a match (**same hash AND `equals()` true**) → return that node's value.
+5. If the bucket is a treeified (red-black tree) structure, the search proceeds in **O(log n)** by traversing the tree instead of a linear list scan.
+
+---
+
+## 7. The `hashCode()` / `equals()` Contract
+
+Two mandatory rules govern how `HashMap` (and any hash-based collection) must behave:
+
+1. **If two objects are equal (`equals()` returns `true`), their `hashCode()` values must also be equal.**
+   - Guarantees that calling `hashCode()` repeatedly on an equal key always routes to the **same bucket index**, which is what makes `get`/`put` consistent.
+2. **If two objects have the same `hashCode()`, they are not necessarily equal.**
+   - Different keys **can** produce the same hash (a **hash collision**) — this is expected and handled via chaining/treeification, not a bug.
+   - Consequently, `HashMap` lookups must **always** verify with `equals()` in addition to comparing hashes — never rely on hash equality alone to conclude object equality.
+
+---
+
+## 8. Collision Handling Summary
+
+| Scenario | Mechanism |
+|---|---|
+| Two different keys hash to the same bucket index | A linked list is formed at that bucket via each `Node`'s `next` pointer (**chaining**). |
+| A bucket's chain length exceeds the **treeify threshold (8)** | The chain is converted into a **balanced red-black tree** for that bucket. |
+| Same key re-inserted (`put`) | Existing value is **overwritten**, not chained. |
+
+---
+
+## 9. Load Factor & Rehashing (Deep Dive)
+
+- **Purpose**: prevents any single bucket's chain from growing excessively long, which would degrade lookup/insertion performance.
+- **Default load factor**: `0.75`.
+- **Resize threshold** = `current capacity × load factor`. Example: capacity `16` × `0.75` = `12` → once the **13th** key-value mapping is inserted, a **rehash** is triggered.
+- **Rehash mechanics**:
+  - Capacity **doubles** (always a power of two: 16 → 32 → 64 → 128 → …).
+  - Every existing entry's bucket index is **recomputed** against the new (larger) capacity and redistributed.
+- **Effect**: a larger table means more available buckets, which **statistically reduces collisions** and keeps chains short — preserving fast average-case performance as the map grows.
+- Load factor alone doesn't **guarantee** low collisions — even with ample capacity, a pathological hash distribution could still cause many keys to collide into the same bucket. This is what the **treeify threshold** (§10) is designed to bound.
+
+---
+
+## 10. Treeification (Bound on Worst-Case Complexity)
+
+- Even with sufficient table capacity, it's possible (worst case) that many keys hash into the **same bucket**, forming a long linked-list chain.
+- **Treeify threshold**: default **8**. Once a bucket's chain length reaches this threshold, `HashMap` converts that bucket's linked list into a **balanced binary search tree** (implemented internally as a **red-black tree**, which self-balances, unlike a plain BST that could degrade to a skewed shape).
+- A balanced BST guarantees **O(log n)** search within that bucket, instead of **O(n)** for a linear linked-list scan.
+- Internally, `HashMap` tracks a **bin count** per bucket; once bin count crosses the treeify threshold, the bucket's structure is converted from list to tree.
+
+---
+
+## 11. Time Complexity
+
+| Case | Complexity | Reason |
+|---|---|---|
+| **Average case** (get/put/remove) | **O(1)** | Hash function distributes keys evenly across buckets; each bucket holds ~0–1 entries. |
+| **Worst case (if only chaining were used, no treeification)** | **O(n)** | All keys collide into one bucket → degenerates to a single linked list scan. |
+| **Actual worst case (with treeification)** | **O(log n)** | Once a bucket's chain exceeds the treeify threshold (8), it converts to a balanced red-black tree, bounding worst-case lookup to logarithmic time. |
+
+> **Interview-ready summary**: `HashMap` offers amortized **O(1)** average performance. Its true worst case is **O(log n)**, not **O(n)** — because any bucket whose chain grows past the treeify threshold (8) is automatically converted from a linked list into a balanced red-black tree.
+
+---
+
+## 12. Null Keys and Values
+
+- `HashMap` **permits**:
+  - **One `null` key** (stored at a computed bucket, same as any other key).
+  - **Multiple `null` values** (values have no uniqueness constraint).
+- Example semantics demonstrated:
+  - `put(null, "test")` — inserts with `null` as the key.
+  - `putIfAbsent(null, "zero")` — since key `null` already maps to a **non-null** value (`"test"`), the call does **nothing** (value stays `"test"`).
+  - `putIfAbsent(0, "zero")` — since key `0` currently maps to `null`, the "absent" condition (empty **or** null-valued) is satisfied, so the value **is** overwritten to `"zero"`.
+
+---
+
+## 13. Iterating a `HashMap`
 
 ```java
-// Conceptual structure
-class Node<K, V> {
-    int hash;
-    K key;
-    V value;
-    Node<K, V> next; // pointer to the next node (for collision chaining)
+for (Map.Entry<Integer, String> entry : map.entrySet()) {
+    Integer key = entry.getKey();
+    String value = entry.getValue();
+    // process key/value
 }
-
-Node<K, V>[] table; // the underlying array — default size 16
 ```
+- `entrySet()` returns a set-like view of the internal `Node<K,V>` objects; each supports `getKey()` and `getValue()`.
+- `keySet()` returns a `Set` view of just the keys, for iterating over keys alone.
+- `values()` returns a `Collection` view of just the values, for iterating over values alone.
 
-- **Default initial capacity**: 16 (indices 0–15) — used automatically if no size is specified during construction.
-- You can also explicitly specify an initial capacity: `new HashMap<>(3)`.
+---
 
-### How `put(key, value)` Works — Step by Step
-1. **Compute the hash** of the key using a hashing algorithm (via `hashCode()`).
-2. **Modulo the hash by the table size** to compute an array index: `index = hash % table.length`.
-3. **Check the target index:**
-   - If it's empty, create a new `Node` (with `hash`, `key`, `value`, `next = null`) and store it there.
-   - If a node already exists at that index (a **collision**), check whether the existing key matches the new key:
-     - If the key **matches**, overwrite the existing value.
-     - If the key **doesn't match**, append a new node to the end of the chain via the `next` pointer (forming a linked list at that index).
+## 14. `HashMap` vs `Hashtable` vs `ConcurrentHashMap`
 
-**Example (table size = 3, for simplicity):**
+| | `HashMap` | `Hashtable` | `ConcurrentHashMap` |
+|---|---|---|---|
+| Thread safety | **Not** thread-safe | Thread-safe (synchronized) | Thread-safe |
+| Null key allowed | Yes (one) | **No** | No |
+| Null value allowed | Yes (multiple) | **No** | No |
+| Ordering guarantee | No defined order | No defined order | No defined order |
+| Structural difference from `HashMap` | — | Otherwise functionally identical to `HashMap` | Uses finer-grained locking internally for concurrency |
+
+- `Hashtable` is essentially a **synchronized version of `HashMap`** — the only material differences are thread-safety and the null key/value restriction.
+- `HashMap` has two thread-safe variants: **`Hashtable`** and **`ConcurrentHashMap`**.
+
+---
+
+## 15. Pitfalls & Best Practices
+
+| Pitfall / Misconception | Correct Understanding |
+|---|---|
+| Assuming equal hash codes imply equal objects | **False** — hash collisions are expected; always rely on `equals()` for actual comparison, never hash equality alone. |
+| Assuming `HashMap` worst-case complexity is **O(n)** | Only true if treeification didn't exist. In modern `HashMap`, once a bucket's chain exceeds the treeify threshold (8), it becomes a red-black tree, bounding worst case to **O(log n)**. |
+| Overriding `equals()` without overriding `hashCode()` (or vice versa) | Breaks the `hashCode`/`equals` contract — two "equal" objects could land in different buckets, silently breaking `get`/`containsKey`/`put` overwrite behavior. **Always override both together.** |
+| Assuming `HashMap` maintains insertion order | It does **not** — use `LinkedHashMap` if insertion order needs to be preserved. |
+| Confusing `put()` and `putIfAbsent()` | `put()` **always overwrites** an existing key's value. `putIfAbsent()` only writes when the key is missing **or** currently mapped to `null`. |
+| Assuming `Hashtable`/`ConcurrentHashMap` behave identically to `HashMap` around nulls | Both **reject** `null` keys and `null` values, unlike `HashMap`. |
+| Using `HashMap` in multithreaded code without synchronization | `HashMap` is **not thread-safe** — use `ConcurrentHashMap` (preferred, finer-grained locking) or a synchronized wrapper/`Hashtable` for concurrent access. |
+
+---
+
+## 16. Quick Reference
+
 ```java
-Map<Integer, String> map = new HashMap<>(3);
-map.put(1, "SJ");
-// hash(1) → some value, e.g., 1234567
-// 1234567 % 3 → index 1
-// table[1] = Node(hash=1234567, key=1, value="SJ", next=null)
+// Declaration with default capacity (16) and default load factor (0.75)
+Map<Integer, String> map = new HashMap<>();
 
-map.put(5, "PJ");
-// hash(5) → some value, e.g., 984120
-// 984120 % 3 → index 2
-// table[2] = Node(hash=984120, key=5, value="PJ", next=null)
+// Core operations
+map.put(1, "SJ");                 // insert or overwrite
+map.get(1);                       // fetch value by key
+map.containsKey(2);                // existence check
+map.putIfAbsent(3, "PJ");          // insert only if key missing or currently null
+map.remove(1);                     // delete mapping, returns removed value
+map.getOrDefault(9, "default");    // fallback if key absent
+map.size();
+map.isEmpty();
 
-map.put(10, "KJ");
-// hash(10) → some value, e.g., 515100
-// 515100 % 3 → index 1 (collision! key=1 already occupies index 1)
-// key 10 ≠ key 1, so append: table[1] → Node(key=1,...) → Node(hash=515100, key=10, value="KJ", next=null)
+// Iteration
+for (Map.Entry<Integer, String> e : map.entrySet()) { ... }
+for (Integer k : map.keySet()) { ... }
+for (String v : map.values()) { ... }
 ```
 
-### How `get(key)` Works — Step by Step
-1. **Compute the hash** of the key being searched for — using the exact same hashing algorithm, so it always produces the **same hash** for the same key.
-2. **Modulo by table size** to find the target index.
-3. **Traverse the chain** (linked list or tree) at that index, comparing each node's key with the target key using `equals()`.
-4. **Return the value** of the first node whose key matches; if the chain is exhausted with no match, return `null`.
-
-**Example:**
-```java
-map.get(5);
-// hash(5) → 984120 (same as during put)
-// 984120 % 3 → index 2
-// Traverse table[2]: key == 5? Yes → return "PJ"
-```
-
-## Collision Resolution & Performance Tuning
-
-### Collisions
-A **collision** occurs when two different keys hash to the **same array index**. `HashMap` resolves this by **chaining** — storing multiple nodes at the same index as a **linked list**, connected via each node's `next` pointer. During insertion, the map checks each node in the chain to see if the key already exists (to overwrite) before appending a new node at the end.
-
-### Load Factor & Rehashing
-| Property | Default Value | Purpose |
-|---|---|---|
-| **Initial Capacity** | 16 | The starting size of the internal array |
-| **Load Factor** | 0.75 | The fraction of capacity that triggers a resize |
-| **Threshold** | `capacity × loadFactor` = 12 (for size 16) | The number of entries at which rehashing occurs |
-
-**How it works:** Once the number of key-value mappings in the table reaches the threshold (e.g., 12 out of 16), inserting the **next** element (the 13th) triggers **rehashing**:
-- The table's capacity **doubles** (16 → 32 → 64 → 128, always a power of two).
-- Every existing entry is **recomputed and redistributed** into the new, larger table (since the modulo calculation changes with the new table size).
-
-**Why this matters:** A smaller table with many entries forces longer collision chains, which slows down search/insert/delete operations (since each requires traversing the chain). By growing the table proactively, the map keeps collision chains short, preserving fast average-case performance.
-
-### Treeify Threshold
-Even with a properly sized table (thanks to the load factor), it's still theoretically possible for many keys to hash to the **same index** — creating one very long linked list ("bucket") even though other parts of the table remain sparse.
-
-**Solution — Treeification:**
-- Once a single bucket's linked-list chain reaches a length of **8** (the **treeify threshold**), `HashMap` converts that bucket from a **linked list** into a **balanced binary search tree** (specifically a **Red-Black Tree** internally).
-- In a balanced BST, searching only requires traversing **one branch** (left or right) at each step, rather than checking every node sequentially.
-
-**Example (Synthesized Example):** Picture a filing cabinet drawer (an index/bucket) so overstuffed with folders (nodes) that flipping through them one by one to find a name takes forever. Once that drawer holds more than 8 folders, the system reorganizes them into an alphabetized binary tree structure instead — so finding a folder now takes a handful of quick left/right decisions rather than checking every single folder.
-
-## The `hashCode()` and `equals()` Contract
-There are two essential rules governing the relationship between these two methods:
-
-1. **If two objects are equal (`object1.equals(object2)` is `true`), their hash codes must also be equal.** This guarantees that calling `hashCode()` on the same key value will *always* produce the same hash — which is essential, since `put()` and `get()` must compute the identical index for the identical key every time.
-2. **If two objects have the same hash code, it does NOT mean the objects are equal.** Different keys can coincidentally produce the same hash (a collision). This is precisely why each node also stores the actual `key` — during lookup, `HashMap` always confirms a match using **both** the hash *and* an `equals()` comparison on the actual key, never relying on the hash alone.
-
-## Time Complexity Breakdown
-
-| Scenario | Time Complexity | Reasoning |
-|---|---|---|
-| **Average case** (get, put, remove) | **O(1)** | Well-distributed hashing means each bucket holds very few (often 0–1) entries |
-| **Worst case — before treeification existed conceptually** | O(N) | If all keys collide into one bucket, it degrades into a single linked list requiring full traversal |
-| **Worst case — with treeification (actual `HashMap` behavior)** | **O(log N)** | Once a bucket's chain exceeds the treeify threshold (8), it converts to a balanced Red-Black Tree, where lookups only traverse one branch per step instead of the whole chain |
-
-**Key interview point:** `HashMap`'s true worst-case complexity is **O(log N)**, not O(N) — because once a bucket's linked list grows past the treeify threshold, it is automatically converted into a balanced binary search tree, bounding the worst-case search time logarithmically rather than linearly.
-
-## HashMap vs. Hashtable
-
-| Feature | HashMap | Hashtable |
-|---|---|---|
-| **Thread Safety** | Not thread-safe | Thread-safe (synchronized) |
-| **Null Keys** | Allows one `null` key | Does **not** allow `null` keys |
-| **Null Values** | Allows `null` values | Does **not** allow `null` values |
-| **Order Guarantee** | Does not maintain insertion order | Does not maintain insertion order |
-
-**Note:** For a thread-safe alternative to `Hashtable` with generally better performance, `ConcurrentHashMap` is the modern recommended choice — it is also thread-safe, unlike plain `HashMap`.
-
-## Key Methods Cheatsheet
-- **`size()`** — returns the number of key-value mappings currently stored.
-- **`isEmpty()`** — returns `true` if the map has zero mappings.
-- **`containsKey(key)`** — returns `true` if the specified key exists in the map.
-- **`get(key)`** — returns the value mapped to the given key (or `null` if not found).
-- **`put(key, value)`** — inserts a new mapping, or overwrites the value if the key already exists.
-- **`putIfAbsent(key, value)`** — inserts the value **only if** the key doesn't currently exist, **or** if the key exists but its current value is `null`; otherwise, it leaves the existing value untouched.
-- **`getOrDefault(key, defaultValue)`** — returns the value for the key if present; otherwise returns the specified default value instead of `null`.
-- **`remove(key)`** — removes the mapping for the given key and returns the removed value.
-- **`entrySet()`** — returns a `Set` view of all key-value pairs (each as a `Map.Entry`), useful for iterating and accessing both `getKey()` and `getValue()`.
-- **`keySet()`** — returns a `Set` view containing only the keys in the map.
-- **`values()`** — returns a `Collection` view containing only the values in the map.
+**Key internal facts to retain for interviews:**
+- Backing structure: array of `Node<K,V>` (`hash`, `key`, `value`, `next`).
+- Default capacity `16`, default load factor `0.75`, resize threshold = `capacity × loadFactor`.
+- Resize doubles capacity and rehashes all entries.
+- Collision → chaining (linked list) → treeified into a red-black tree once a bucket's chain hits **8** entries.
+- Average time complexity: **O(1)**. True worst case: **O(log n)** (not O(n), due to treeification).
